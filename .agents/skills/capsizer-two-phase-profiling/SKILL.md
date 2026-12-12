@@ -79,7 +79,9 @@ Mỗi kịch bản được tổ chức gọn gàng trong thư mục riêng:
   - `K8S_SELECTOR`: Label selector tìm Pod mục tiêu (vd: `app=chatbot`).
   - `SET_POD_CPU` *(Khuyến nghị)*: Tự động đưa CPU Pod về 1 core (`"1"` hoặc `"1000m"`) để tìm điểm gãy chính xác và đo chuẩn $C$ của 1 worker. Tự động nhận diện Deployment/StatefulSet cha qua `ownerReferences` và tự động hoàn nguyên về CPU ban đầu sau khi kết thúc.
   - `RESTORE_POD_CPU` *(Tùy chọn)*: Mặc định `true` (tự hoàn nguyên CPU cũ).
-  - `PROFILE_TYPE`: Hỗ trợ đơn lẻ (`pyspy`, `perf`) hoặc **đa profiler chạy tuần tự** (`pyspy,perf` hoặc `all`), xuất riêng từng file `flamegraph_knee_<RPS>rps_<prof>.svg`.
+  - `PROFILE_TYPE`: Mặc định **`auto`** — tự nhận diện runtime trong Pod (thấy Go `pprof` → thêm `pprof`, thấy Python → thêm `pyspy`) và **luôn chạy kèm `perf`** bất kể ngôn ngữ nào. Vẫn hỗ trợ khai báo tường minh (`pyspy`, `perf`, `pprof`, `pyspy,perf`, `pprof,perf` hoặc `all`).
+  - `HEALTH_PATH` *(Tùy chọn)*: Đường dẫn endpoint health check bên trong Pod (mặc định `/health/live`; với ứng dụng Go dùng `/healthz` hoặc `/health` thì khai báo tại đây).
+  - `PPROF_PORT`, `PPROF_PATH`, `PPROF_PROFILES`, `PPROF_SECONDS` *(Tùy chọn, dùng khi `PROFILE_TYPE` có `pprof`)*: Thu thập Go `net/http/pprof` từ `http://127.0.0.1:<PPROF_PORT><PPROF_PATH>` (mặc định `127.0.0.1:6060/debug/pprof`) ngay bên trong Pod qua `/tmp/probe` (tận dụng cùng Network Namespace nên lấy được cả khi app chỉ bind `localhost:6060`). Mặc định thu thập `cpu,heap,goroutine,mutex,block` + mốc `heap_before` (để diff RAM) + `/debug/vars` (nếu có).
   - `TARGET_PORT` *(Tùy chọn)*: Mặc định tự động bóc tách từ `url` trong `scenario.json`.
 
 ---
@@ -135,6 +137,7 @@ go build -o bin/capsizer ./cmd/capsizer
 
 ### Trường hợp 4: Đọc và Phân tích Kết quả sau khi chạy
 Sau khi `./bin/capsizer` hoàn tất, Agent đọc trực tiếp các tạo phẩm trong thư mục kết quả (`benchmark-results/<run_id>/`):
-1. `phase1-report.txt`: Bảng phân tích theo từng bậc RPS (`p50`, `p95`, `p99`, `CPU cores`, `throttle%`, `ramMB`, `conns`, `LISTEN queue`, `/health/live`), chẩn đoán cơ chế gây nghẽn, điểm gãy (`Knee Point`), phân tích kết nối TCP (`ESTAB`, `TIME_WAIT`, `CLOSE_WAIT`) từ `/proc/net/tcp`, kèm công thức tính số bản sao (Replicas / Workers) cần thiết.
+1. `phase1-report.txt`: Bảng phân tích theo từng bậc RPS (`p50`, `p95`, `p99`, `CPU cores`, `throttle%`, `ramMB`, `conns`, `LISTEN queue`, health check), chẩn đoán cơ chế gây nghẽn, điểm gãy (`Knee Point`), phân tích kết nối TCP (`ESTAB`, `TIME_WAIT`, `CLOSE_WAIT`) từ `/proc/net/tcp`, tóm tắt Pha 2 (`Mục 4` & `Mục 5` nếu có Go pprof), kèm công thức tính số bản sao (Replicas / Workers) cần thiết.
 2. `phase2-probe.jsonl` & `connections_knee_<RPS>rps.txt`: Dữ liệu probe chạy song song trong suốt thời gian Profiling Pha 2 và báo cáo chi tiết trạng thái socket mạng bằng `analyze-connections` (`ss`).
 3. `flamegraph_knee_<RPS>rps_pyspy.svg` & `flamegraph_knee_<RPS>rps_perf.svg`: Biểu đồ FlameGraph tại bậc tải gãy để chỉ ra chính xác hàm Python / C-extension / Kernel gây nghẽn CPU.
+4. `pprof/summary.txt` *(khi chạy `PROFILE_TYPE="pprof"` cho ứng dụng Golang)*: Báo cáo tổng hợp chi tiết từ `go tool pprof` gồm Top CPU, Heap Inuse, Heap Allocs (GC pressure), Heap Inuse Diff (so sánh trước/sau tải Pha 2), tổng số & stack Goroutines (`pprof/goroutine.txt`), Mutex/Block contention và Runtime MemStats (`pprof/vars.json`). Các file gốc `.pb.gz` đều lưu gọn trong `pprof/`.

@@ -227,7 +227,11 @@ File `scenario.env` dùng để khai báo các tham số môi trường và đi�
 | `K8S_SELECTOR` | `""` | Label selector để tự động tìm Pod mục tiêu trên cụm K8s (vd: `"app=chatbot"`). |
 | `SET_POD_CPU` | `""` | Tự động điều chỉnh CPU của Pod/Deployment về mức chỉ định (vd: `"1"` hoặc `"1000m"`) trước khi đo. Hệ thống tự động truy vết ra Deployment cha qua `ownerReferences` (không cần khai báo thêm `K8S_DEPLOYMENT`) và tự động hoàn nguyên về CPU ban đầu sau khi kết thúc. |
 | `RESTORE_POD_CPU`| `"true"` | Tự động hoàn nguyên CPU ban đầu sau khi chạy xong (hoặc khi bị gián đoạn). Đặt `"false"` nếu muốn giữ nguyên mức CPU mới. |
-| `PROFILE_TYPE` | `"pyspy"` | Công cụ profiling: `"pyspy"`, `"perf"`, `"pyspy,perf"` hoặc `"all"`. |
+| `PROFILE_TYPE` | `"auto"` | Công cụ profiling Pha 2: `"auto"` (mặc định: tự nhận diện Go `pprof` / Python `pyspy` và **luôn chạy kèm `perf`**), hoặc khai báo tường minh `"pprof"`, `"pyspy"`, `"perf"`, `"pprof,perf"`, `"pyspy,perf"`, `"all"`. |
+| `HEALTH_PATH` | `"/health/live"` | Đường dẫn endpoint health check bên trong Pod (vd: `"/healthz"`, `"/health"`). |
+| `PPROF_PORT` | `6060` | Cổng Go `net/http/pprof` bên trong Pod (gọi qua `127.0.0.1:<port>` từ container công cụ). |
+| `PPROF_PATH` | `"/debug/pprof"` | Đường dẫn prefix của Go `pprof`. |
+| `PPROF_PROFILES` | `"cpu,heap,goroutine,mutex,block"` | Danh sách profile Go cần lấy (có thể thêm `trace`, `allocs`, `threadcreate`). |
 | `TARGET_PORT` | `""` | Cổng TCP nội bộ của Pod (tự động bóc tách từ `url` nếu để trống). |
 | `STEPS` | `"2,4,8,16,32"` | Dải bậc RPS phát tải. |
 | `STEP_SECONDS` | `30` | Thời gian chạy cho mỗi bậc tải (giây). |

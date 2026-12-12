@@ -154,6 +154,36 @@ func (r *Runner) PreflightCheck(ctx context.Context) error {
 		}
 	}
 
+	preflightProfs := r.parseProfilers(r.cfg.ProfileType)
+	if hasProfiler(preflightProfs, "pprof") || hasProfiler(preflightProfs, "auto") {
+		fmt.Println("\n[Go pprof] Kiểm tra cấu hình endpoint pprof cho Pha 2:")
+		if hasProfiler(preflightProfs, "auto") {
+			fmt.Println("      • Chế độ PROFILE_TYPE=auto: tự nhận diện Go pprof / Python py-spy và luôn chạy kèm perf.")
+		}
+		fmt.Printf("      • Endpoint pprof kiểm tra: %s (profiles: %s)\n", r.pprofBaseURL(), strings.Join(parsePprofProfiles(r.cfg.PprofProfiles), ","))
+		if r.shouldFetchPprofDirect() {
+			if err := r.checkPprofEndpoint(ctx, ""); err != nil {
+				fmt.Printf("      [CẢNH BÁO] %v\n", err)
+			} else {
+				fmt.Println("      ✓ Kết nối Go pprof thành công (HTTP 200 OK).")
+			}
+		} else if r.cfg.K8sPod != "" {
+			if st, err := r.k8sClient.GetPodContainerStatus(ctx, r.cfg.K8sPod, r.cfg.K8sContainer, r.toolContainer()); err == nil && (st.DebugRunning || r.cfg.K8sMode == "sidecar") {
+				if pErr := r.checkPprofEndpoint(ctx, r.toolContainer()); pErr != nil {
+					if hasProfiler(preflightProfs, "pprof") {
+						fmt.Printf("      [CẢNH BÁO] Chưa kết nối được pprof trong Pod (%v)\n", pErr)
+					} else {
+						fmt.Printf("      • Chưa thấy Go pprof mở tại %s (nếu là ứng dụng Python/khác thì bình thường).\n", r.pprofBaseURL())
+					}
+				} else {
+					fmt.Println("      ✓ Kết nối Go pprof nội bộ Pod thành công (HTTP 200 OK).")
+				}
+			} else {
+				fmt.Printf("      ✓ Sẽ tự kiểm tra & thu thập qua /tmp/probe bên trong Pod (cùng Network Namespace với %s) khi chạy Pha 2.\n", r.pprofBaseURL())
+			}
+		}
+	}
+
 	fmt.Println("================================================================================")
 	fmt.Println("✓ TẤT CẢ LIÊN KẾT 3 MÁY ĐỀU SẴN SÀNG!")
 	fmt.Println("================================================================================")
@@ -659,7 +689,7 @@ func (r *Runner) Run(ctx context.Context) error {
 		}
 	}
 
-	profilers := r.parseProfilers(r.cfg.ProfileType)
+	profilers := r.detectAndResolveProfilers(ctx, execContainer)
 	profDuration := 30
 	warmupSec := 5
 
@@ -671,9 +701,15 @@ func (r *Runner) Run(ctx context.Context) error {
 			profDuration, warmupSec)
 	}
 
-	totalDuration := len(profilers)*(profDuration+5) + warmupSec + 5
+	totalDuration := r.estimatePhase2Duration(profilers, profDuration, warmupSec)
 	phase2RampLog := filepath.Join(r.cfg.OutDir, "phase2-ramp.jsonl")
 	phase2ProbeLog := filepath.Join(r.cfg.OutDir, "phase2-probe.jsonl")
+
+	// Nếu có bật Go pprof (và có heap), chụp mốc heap nền trước khi bắn tải Pha 2 để diff phát hiện RAM phình/leak
+	var heapBeforePath string
+	if hasProfiler(profilers, "pprof") {
+		heapBeforePath = r.capturePprofHeapBaseline(ctx, execContainer)
+	}
 
 	// Khởi chạy probe song song trong Pha 2 để đo CPU, RAM, TCP & Active Connections trong code suốt thời gian profiling
 	var (
@@ -796,7 +832,17 @@ func (r *Runner) Run(ctx context.Context) error {
 	}
 
 	generatedSVGs := []string{}
+	var pprofResult *PprofResult
 	for _, prof := range profilers {
+		if prof == "pprof" {
+			pprofResult = r.collectPprofProfiles(ctx, execContainer, profRPS, profDuration, heapBeforePath)
+			if pprofResult != nil && len(pprofResult.SVGs) > 0 {
+				generatedSVGs = append(generatedSVGs, pprofResult.SVGs...)
+			}
+			time.Sleep(2 * time.Second)
+			continue
+		}
+
 		fmt.Printf("\n--> [PROFILING: %s] Đang lấy mẫu %ds trong container '%s' (tại %.1f req/s)...\n", prof, profDuration, execContainer, profRPS)
 		localSVG := filepath.Join(r.cfg.OutDir, fmt.Sprintf("flamegraph_knee_%.0frps_%s.svg", profRPS, prof))
 		remoteSVG := fmt.Sprintf("/tmp/flamegraph_%s.svg", prof)
@@ -804,7 +850,13 @@ func (r *Runner) Run(ctx context.Context) error {
 		if r.cfg.K8sPod != "" {
 			pidResolveSnippet := fmt.Sprintf(
 				"PID=%d; if [ \"$PID\" -le 0 ]; then "+
-					"PID=$(pgrep -f 'uvicorn|gunicorn|python|fastapi' | grep -v '/tmp/probe' | grep -vw \"$$\" | head -n 1); "+
+					"PID=$(pgrep -f 'uvicorn|gunicorn|python|fastapi|granian' | grep -v '/tmp/probe' | grep -vw \"$$\" | head -n 1); "+
+					"if [ -z \"$PID\" ]; then "+
+					"COMM1=$(cat /proc/1/comm 2>/dev/null || true); "+
+					"case \"$COMM1\" in sh|ash|bash|dash|tini|dumb-init|docker-init) "+
+					"PID=$(ps -eo pid,ppid,comm 2>/dev/null | awk '$2==1 && $3!=\"sleep\" && $3!=\"probe\" && $3!=\"sh\" && $3!=\"bash\" {print $1; exit}') ;; "+
+					"esac; "+
+					"fi; "+
 					"fi; "+
 					"case \"$PID\" in ''|*[!0-9]*) PID=1 ;; esac; "+
 					"echo \"Target PID=$PID\"",
@@ -885,6 +937,13 @@ func (r *Runner) Run(ctx context.Context) error {
 		}
 	}
 
+	if pprofResult != nil && pprofResult.SummaryBlock != "" {
+		pprofBlock := fmt.Sprintf("\n▶ 5. PHÂN TÍCH GO PPROF TẠI KNEE POINT (TẠI %.1f REQ/S):\n%s", profRPS, pprofResult.SummaryBlock)
+		report.ReportText += pprofBlock
+		_ = os.WriteFile(reportLog, []byte(report.ReportText), 0644)
+		fmt.Print(pprofBlock)
+	}
+
 	fmt.Println("\n================================================================================")
 	fmt.Println("✓ HOÀN TẤT TOÀN DIỆN QUY TRÌNH 2 PHA ĐỊNH CHUẨN VÀ PROFILING!")
 	fmt.Println("================================================================================")
@@ -895,11 +954,17 @@ func (r *Runner) Run(ctx context.Context) error {
 	if fileExists(connReportPath) {
 		fmt.Printf("Báo cáo Socket (ss)      : %s\n", connReportPath)
 	}
+	if pprofResult != nil && len(pprofResult.Files) > 0 {
+		fmt.Printf("Thư mục Go pprof         : %s (%d files)\n", pprofResult.Dir, len(pprofResult.Files))
+		if pprofResult.SummaryPath != "" {
+			fmt.Printf("Báo cáo pprof (cho AI)   : %s\n", pprofResult.SummaryPath)
+		}
+	}
 	if len(generatedSVGs) > 0 {
 		for _, s := range generatedSVGs {
 			fmt.Printf("  • FlameGraph SVG: %s\n", s)
 		}
-	} else {
+	} else if pprofResult == nil || pprofResult.SummaryPath == "" {
 		fmt.Println("  • FlameGraph SVG: (Không có file nào được tạo — xem cảnh báo phía trên)")
 	}
 	fmt.Println("================================================================================")
@@ -908,8 +973,9 @@ func (r *Runner) Run(ctx context.Context) error {
 
 // buildProbeArgs tạo chuỗi tham số khởi chạy binary probe.
 func (r *Runner) buildProbeArgs(outFile string) string {
-	return fmt.Sprintf("-port %d -target http://127.0.0.1:%d -out %s",
-		r.cfg.TargetPort, r.cfg.TargetPort, outFile)
+	healthPath := normalizePathPrefix(r.cfg.HealthPath, "/health/live")
+	return fmt.Sprintf("-port %d -target http://127.0.0.1:%d -health-path %s -out %s",
+		r.cfg.TargetPort, r.cfg.TargetPort, quoteShellArg(healthPath), outFile)
 }
 
 func isValidSVGFile(path string) bool {
@@ -983,13 +1049,14 @@ func (r *Runner) waitAppStable(ctx context.Context, execContainer string, requir
 	if r.cfg.K8sPod == "" || requiredStreak <= 0 || timeout <= 0 {
 		return
 	}
-	fmt.Printf("==> [Health Gate] Đang chờ ứng dụng (port %d) phản hồi /health/live 200 ổn định (%d lần liên tiếp, tối đa %ds)...\n",
-		r.cfg.TargetPort, requiredStreak, int(timeout.Seconds()))
+	healthPath := normalizePathPrefix(r.cfg.HealthPath, "/health/live")
+	fmt.Printf("==> [Health Gate] Đang chờ ứng dụng (port %d) phản hồi %s 200 ổn định (%d lần liên tiếp, tối đa %ds)...\n",
+		r.cfg.TargetPort, healthPath, requiredStreak, int(timeout.Seconds()))
 
 	checkCmd := fmt.Sprintf(
 		"if [ -x /tmp/probe ]; then PBIN=/tmp/probe; elif command -v probe >/dev/null 2>&1; then PBIN=probe; else PBIN=/tmp/probe; fi; "+
-			"$PBIN -port %d -target http://127.0.0.1:%d -health-timeout 3 -once 2>/dev/null",
-		r.cfg.TargetPort, r.cfg.TargetPort,
+			"$PBIN -port %d -target http://127.0.0.1:%d -health-path %s -health-timeout 3 -once 2>/dev/null",
+		r.cfg.TargetPort, r.cfg.TargetPort, quoteShellArg(healthPath),
 	)
 
 	deadline := time.Now().Add(timeout)
@@ -1012,12 +1079,12 @@ func (r *Runner) waitAppStable(ctx context.Context, execContainer string, requir
 		if err == nil && strings.Contains(compact, `"health_code":200`) {
 			streak++
 			if streak >= requiredStreak {
-				fmt.Printf("    ✓ Ứng dụng đã ổn định (%d/%d lần /health/live = 200 OK).\n", streak, requiredStreak)
+				fmt.Printf("    ✓ Ứng dụng đã ổn định (%d/%d lần %s = 200 OK).\n", streak, requiredStreak, healthPath)
 				return
 			}
 		} else {
 			if streak > 0 {
-				fmt.Printf("    [!] /health/live nhấp nháy, reset streak (%d -> 0)...\n", streak)
+				fmt.Printf("    [!] %s nhấp nháy, reset streak (%d -> 0)...\n", healthPath, streak)
 			}
 			streak = 0
 		}
@@ -1029,8 +1096,8 @@ func (r *Runner) waitAppStable(ctx context.Context, execContainer string, requir
 		}
 	}
 
-	fmt.Printf("    [CẢNH BÁO] Hết thời gian chờ %ds nhưng ứng dụng chưa đạt %d lần /health/live 200 liên tiếp (streak: %d/%d). Tiếp tục chạy...\n",
-		int(timeout.Seconds()), requiredStreak, streak, requiredStreak)
+	fmt.Printf("    [CẢNH BÁO] Hết thời gian chờ %ds nhưng ứng dụng chưa đạt %d lần %s 200 liên tiếp (streak: %d/%d). Tiếp tục chạy...\n",
+		int(timeout.Seconds()), requiredStreak, healthPath, streak, requiredStreak)
 }
 
 // warmupApplication bắn một loạt request thật từ kịch bản ở tần suất thấp (0.5 req/s trong 10s, tối đa 2 vòng)
@@ -1343,18 +1410,55 @@ func (r *Runner) setupRemoteLoadgen(ctx context.Context) error {
 func (r *Runner) parseProfilers(raw string) []string {
 	parts := strings.Split(strings.ReplaceAll(raw, " ", ","), ",")
 	var res []string
+	seen := make(map[string]bool)
+	addUnique := func(p string) {
+		if p == "" || seen[p] {
+			return
+		}
+		seen[p] = true
+		res = append(res, p)
+	}
 	for _, p := range parts {
 		p = strings.ToLower(strings.TrimSpace(p))
-		if p == "all" {
-			res = append(res, "pyspy", "perf")
-		} else if p != "" {
-			res = append(res, p)
+		switch p {
+		case "":
+			continue
+		case "all":
+			addUnique("pyspy")
+			addUnique("perf")
+		case "go-pprof", "gopprof", "golang":
+			addUnique("pprof")
+		case "py-spy":
+			addUnique("pyspy")
+		default:
+			addUnique(p)
 		}
 	}
 	if len(res) == 0 {
-		res = append(res, "pyspy")
+		res = append(res, "auto")
 	}
 	return res
+}
+
+func hasProfiler(profilers []string, name string) bool {
+	for _, p := range profilers {
+		if p == name {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *Runner) estimatePhase2Duration(profilers []string, profDuration, warmupSec int) int {
+	total := warmupSec + 5
+	for _, p := range profilers {
+		if p == "pprof" {
+			total += r.estimatePprofDuration(profDuration)
+		} else {
+			total += profDuration + 5
+		}
+	}
+	return total
 }
 
 func (r *Runner) printBanner() {
@@ -1374,8 +1478,18 @@ func (r *Runner) printBanner() {
 		fmt.Printf("[3] Cụm K8s mục tiêu  : Local Kubectl -> Pod %s/%s (mode: %s)\n",
 			r.cfg.K8sNamespace, r.cfg.K8sPod, r.cfg.K8sMode)
 	}
-	fmt.Printf("Endpoint nhận request : %s (Scenario: %s, TargetPort: %d)\n", r.cfg.URL, r.cfg.Scenario, r.cfg.TargetPort)
+	fmt.Printf("Endpoint nhận request : %s (Scenario: %s, TargetPort: %d, Health: %s)\n",
+		r.cfg.URL, r.cfg.Scenario, r.cfg.TargetPort, normalizePathPrefix(r.cfg.HealthPath, "/health/live"))
 	fmt.Printf("Dải bậc tải           : %s (Mỗi bậc: %ds, Cooldown: %ds)\n", r.cfg.Steps, r.cfg.StepSeconds, r.cfg.Cooldown)
+	profilers := r.parseProfilers(r.cfg.ProfileType)
+	if hasProfiler(profilers, "auto") {
+		fmt.Printf("Profiler Pha 2        : auto (tự nhận diện Go pprof [%s] / Python pyspy + luôn chạy perf)\n", r.pprofBaseURL())
+	} else if hasProfiler(profilers, "pprof") {
+		fmt.Printf("Profiler Pha 2        : %s (Go pprof: %s [%s])\n",
+			strings.Join(profilers, ","), r.pprofBaseURL(), strings.Join(parsePprofProfiles(r.cfg.PprofProfiles), ","))
+	} else {
+		fmt.Printf("Profiler Pha 2        : %s\n", strings.Join(profilers, ","))
+	}
 	if r.cfg.SetPodCPU != "" {
 		fmt.Printf("Cấu hình CPU Pod      : Tự động đưa về %s core (Khôi phục khi xong: %v)\n", r.cfg.SetPodCPU, r.cfg.RestorePodCPU)
 	}

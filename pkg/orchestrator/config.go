@@ -47,8 +47,18 @@ type Config struct {
 	TargetPort       int
 	PortExplicit     bool
 	TargetPID        int
+	HealthPath       string // Mặc định "/health/live" (ví dụ "/healthz", "/health")
 	KubeconfigPath   string
 	ContextName      string
+
+	// [Go pprof Profiling (Pha 2)]
+	PprofPort         int      // Cổng pprof nội bộ Pod (mặc định 6060)
+	PprofPath         string   // Đường dẫn prefix pprof (mặc định "/debug/pprof")
+	PprofURL          string   // URL đầy đủ tùy chọn (dùng cho host ngoài K8s hoặc endpoint riêng)
+	PprofProfiles     string   // Danh sách profile cần lấy (mặc định "cpu,heap,goroutine,mutex,block")
+	PprofSeconds      int      // Thời lượng lấy mẫu CPU profile (0 = tự dùng profDuration 30s)
+	PprofTraceSeconds int      // Thời lượng lấy mẫu execution trace nếu bật "trace" (mặc định 5s)
+	PprofHeaders      []string // HTTP headers tùy chọn dạng "Key: Value" khi pprof có auth
 
 	// [Kịch bản]
 	Scenario     string
@@ -67,7 +77,7 @@ type Config struct {
 	MaxInflight  int
 	CacheBust    bool
 	SkipVerify   bool
-	ProfileType  string // "pyspy", "perf", "all", ...
+	ProfileType  string // "auto" (mặc định: tự nhận diện Go pprof / Python pyspy + luôn chạy perf), "pyspy", "perf", "pprof", "pprof,perf", "all", ...
 	ExtraOpts    []string
 }
 
@@ -84,16 +94,22 @@ func NewDefaultConfig() *Config {
 		K8sMode:          "debug",
 		SidecarImage:     "docker.io/duyle95/profiling-sidecar:latest",
 		SidecarContainer: "sidecar",
-		RestorePodCPU:    true,
-		TargetPort:       8000,
-		Method:           "GET",
+		RestorePodCPU:     true,
+		TargetPort:        8000,
+		HealthPath:        "/health/live",
+		PprofPort:         6060,
+		PprofPath:         "/debug/pprof",
+		PprofProfiles:     "cpu,heap,goroutine,mutex,block",
+		PprofSeconds:      0,
+		PprofTraceSeconds: 5,
+		Method:            "GET",
 		Steps:            "2,4,8,16,32",
 		StepSeconds:      30,
 		BaselineWait:     60,
 		Cooldown:         15,
 		Timeout:          120,
 		MaxInflight:      2000,
-		ProfileType:      "pyspy",
+		ProfileType:      "auto",
 	}
 }
 
@@ -260,7 +276,8 @@ func (c *Config) ApplyOSEnv() {
 		"K8S_SSH_HOST", "K8S_SSH_USER", "K8S_SSH_PORT", "K8S_SSH_KEY", "K8S_SSH_JUMP", "K8S_USE_SUDO",
 		"K8S_NAMESPACE", "K8S_POD", "K8S_SELECTOR", "K8S_CONTAINER", "K8S_MODE",
 		"SIDECAR_IMAGE", "SIDECAR_CONTAINER", "K8S_KUBECONFIG", "KUBECONFIG", "K8S_CONTEXT",
-		"SET_POD_CPU", "RESTORE_POD_CPU", "PROFILE_TYPE", "TARGET_PORT", "TARGET_PID",
+		"SET_POD_CPU", "RESTORE_POD_CPU", "PROFILE_TYPE", "TARGET_PORT", "TARGET_PID", "HEALTH_PATH",
+		"PPROF_PORT", "PPROF_PATH", "PPROF_URL", "PPROF_PROFILES", "PPROF_SECONDS", "PPROF_TRACE_SECONDS", "PPROF_HEADER", "PPROF_HEADERS",
 		"STEPS", "STEP_SECONDS", "BASELINE_WAIT", "COOLDOWN", "SETTLE", "TIMEOUT",
 		"MAX_INFLIGHT", "CACHE_BUST", "SKIP_VERIFY", "TARGET_URL",
 	}
@@ -412,6 +429,43 @@ func (c *Config) applyEnvMap(envMap map[string]string, baseDir string) {
 			c.TargetPID = pid
 		}
 	}
+	if v, ok := envMap["HEALTH_PATH"]; ok && v != "" {
+		c.HealthPath = v
+	}
+	if v, ok := envMap["PPROF_PORT"]; ok && v != "" {
+		if p, err := strconv.Atoi(v); err == nil && p > 0 {
+			c.PprofPort = p
+		}
+	}
+	if v, ok := envMap["PPROF_PATH"]; ok && v != "" {
+		c.PprofPath = v
+	}
+	if v, ok := envMap["PPROF_URL"]; ok && v != "" {
+		c.PprofURL = v
+	}
+	if v, ok := envMap["PPROF_PROFILES"]; ok && v != "" {
+		c.PprofProfiles = v
+	}
+	if v, ok := envMap["PPROF_SECONDS"]; ok && v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			c.PprofSeconds = n
+		}
+	}
+	if v, ok := envMap["PPROF_TRACE_SECONDS"]; ok && v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			c.PprofTraceSeconds = n
+		}
+	}
+	for _, hk := range []string{"PPROF_HEADER", "PPROF_HEADERS"} {
+		if v, ok := envMap[hk]; ok && v != "" {
+			for _, item := range strings.Split(v, ";") {
+				item = strings.TrimSpace(item)
+				if item != "" {
+					c.PprofHeaders = append(c.PprofHeaders, item)
+				}
+			}
+		}
+	}
 	if v, ok := envMap["STEPS"]; ok && v != "" {
 		c.Steps = v
 	}
@@ -552,6 +606,31 @@ func (c *Config) Finalize() {
 	if c.TargetPort <= 0 {
 		c.TargetPort = 8000
 	}
+	c.HealthPath = normalizePathPrefix(c.HealthPath, "/health/live")
+	if c.PprofPort <= 0 {
+		c.PprofPort = 6060
+	}
+	c.PprofPath = normalizePathPrefix(c.PprofPath, "/debug/pprof")
+	if strings.TrimSpace(c.PprofProfiles) == "" {
+		c.PprofProfiles = "cpu,heap,goroutine,mutex,block"
+	}
+	if c.PprofTraceSeconds <= 0 {
+		c.PprofTraceSeconds = 5
+	}
+}
+
+func normalizePathPrefix(p, defaultPath string) string {
+	p = strings.TrimSpace(p)
+	if p == "" {
+		return defaultPath
+	}
+	if !strings.HasPrefix(p, "/") {
+		p = "/" + p
+	}
+	if len(p) > 1 {
+		p = strings.TrimRight(p, "/")
+	}
+	return p
 }
 
 func extractPortFromURL(rawURL string) int {

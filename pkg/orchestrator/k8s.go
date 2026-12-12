@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -801,7 +802,7 @@ func (k *K8sClient) StreamExecInPod(ctx context.Context, podName, containerName,
 	return scanner.Err()
 }
 
-// CopyFromPod đọc nội dung file từ bên trong Pod và ghi trực tiếp về máy local
+// CopyFromPod đọc nội dung file văn bản từ bên trong Pod và ghi trực tiếp về máy local
 // qua luồng stdout của kubectl exec (không tạo file tạm và không dùng lệnh xóa trên Server K8s).
 func (k *K8sClient) CopyFromPod(ctx context.Context, podName, containerName, remotePath, localPath string) error {
 	content, err := k.ExecInPod(ctx, podName, containerName, fmt.Sprintf("cat %s", quoteShellArg(remotePath)))
@@ -813,6 +814,47 @@ func (k *K8sClient) CopyFromPod(ctx context.Context, podName, containerName, rem
 	}
 	_ = os.MkdirAll(filepath.Dir(localPath), 0755)
 	return os.WriteFile(localPath, []byte(content+"\n"), 0644)
+}
+
+// CopyBinaryFromPod tải file nhị phân (như .pb.gz, trace) từ bên trong Pod về máy local an toàn qua base64.
+func (k *K8sClient) CopyBinaryFromPod(ctx context.Context, podName, containerName, remotePath, localPath string) error {
+	cmd := fmt.Sprintf("printf 'CAPSIZER_B64_BEGIN\\n'; base64 %s; printf '\\nCAPSIZER_B64_END\\n'", quoteShellArg(remotePath))
+	rawOut, err := k.ExecInPod(ctx, podName, containerName, cmd)
+	if err != nil {
+		return err
+	}
+	data, err := decodeMarkedBase64(rawOut)
+	if err != nil {
+		return fmt.Errorf("lỗi giải mã file nhị phân %s từ Pod %s: %w", remotePath, podName, err)
+	}
+	if len(data) == 0 {
+		return fmt.Errorf("file nhị phân %s trong Pod %s rỗng", remotePath, podName)
+	}
+	_ = os.MkdirAll(filepath.Dir(localPath), 0755)
+	return os.WriteFile(localPath, data, 0644)
+}
+
+func decodeMarkedBase64(raw string) ([]byte, error) {
+	const beginMarker = "CAPSIZER_B64_BEGIN"
+	const endMarker = "CAPSIZER_B64_END"
+
+	payload := raw
+	if start := strings.Index(payload, beginMarker); start >= 0 {
+		payload = payload[start+len(beginMarker):]
+		if end := strings.Index(payload, endMarker); end >= 0 {
+			payload = payload[:end]
+		}
+	}
+	cleaned := strings.Map(func(r rune) rune {
+		if r == ' ' || r == '\t' || r == '\n' || r == '\r' {
+			return -1
+		}
+		return r
+	}, payload)
+	if cleaned == "" {
+		return nil, fmt.Errorf("dữ liệu base64 rỗng")
+	}
+	return base64.StdEncoding.DecodeString(cleaned)
 }
 
 // CopyToPod sao chép file từ máy local vào bên trong Pod.

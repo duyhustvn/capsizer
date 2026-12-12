@@ -71,6 +71,16 @@ func RunBatchWithOverrides(ctx context.Context, baseCfg *Config, scenarios []str
 
 		// Khởi tạo cấu hình độc lập cho kịch bản này từ cấu hình hạ tầng nền
 		scCfg := *baseCfg
+		if len(baseCfg.PprofHeaders) > 0 {
+			scCfg.PprofHeaders = append([]string{}, baseCfg.PprofHeaders...)
+		} else {
+			scCfg.PprofHeaders = nil
+		}
+		if len(baseCfg.ExtraOpts) > 0 {
+			scCfg.ExtraOpts = append([]string{}, baseCfg.ExtraOpts...)
+		} else {
+			scCfg.ExtraOpts = nil
+		}
 		scCfg.PortExplicit = false
 		scCfg.K8sPod = ""
 		scCfg.K8sSelector = ""

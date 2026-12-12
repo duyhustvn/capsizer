@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"encoding/base64"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -626,15 +627,121 @@ func healthSample(url string, timeout time.Duration) (float64, *int) {
 	return elapsedMs, &code
 }
 
+type headerList []string
+
+func (h *headerList) String() string {
+	return strings.Join(*h, ", ")
+}
+
+func (h *headerList) Set(val string) error {
+	val = strings.TrimSpace(val)
+	if val != "" {
+		*h = append(*h, val)
+	}
+	return nil
+}
+
+const (
+	fetchB64BeginMarker = "CAPSIZER_B64_BEGIN"
+	fetchB64EndMarker   = "CAPSIZER_B64_END"
+)
+
+func normalizeHealthPath(p string) string {
+	p = strings.TrimSpace(p)
+	if p == "" {
+		return "/health/live"
+	}
+	if !strings.HasPrefix(p, "/") {
+		return "/" + p
+	}
+	return p
+}
+
+// fetchHTTP thực hiện HTTP GET tới URL nội bộ (ví dụ http://127.0.0.1:6060/debug/pprof/...)
+// để thu thập profile/metrics từ bên trong Pod mà không phụ thuộc curl/wget.
+func fetchHTTP(rawURL string, timeout time.Duration, headers []string) ([]byte, int, error) {
+	if timeout <= 0 {
+		timeout = 60 * time.Second
+	}
+	client := &http.Client{Timeout: timeout}
+	req, err := http.NewRequest(http.MethodGet, rawURL, nil)
+	if err != nil {
+		return nil, 0, err
+	}
+	for _, h := range headers {
+		parts := strings.SplitN(h, ":", 2)
+		if len(parts) == 2 {
+			k := strings.TrimSpace(parts[0])
+			v := strings.TrimSpace(parts[1])
+			if k != "" {
+				req.Header.Add(k, v)
+			}
+		}
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer resp.Body.Close()
+
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, resp.StatusCode, err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		preview := strings.TrimSpace(string(body))
+		if len(preview) > 200 {
+			preview = preview[:200] + "..."
+		}
+		return body, resp.StatusCode, fmt.Errorf("HTTP %d (%s)", resp.StatusCode, preview)
+	}
+	return body, resp.StatusCode, nil
+}
+
+func runFetchMode(opts *options) error {
+	timeout := time.Duration(opts.fetchTimeout * float64(time.Second))
+	data, _, err := fetchHTTP(opts.fetchURL, timeout, opts.fetchHeaders)
+	if err != nil {
+		return err
+	}
+	if opts.fetchOut != "" {
+		if err := os.MkdirAll(filepath.Dir(opts.fetchOut), 0755); err != nil {
+			return err
+		}
+		if err := os.WriteFile(opts.fetchOut, data, 0644); err != nil {
+			return err
+		}
+	}
+	if opts.fetchB64 {
+		fmt.Println(fetchB64BeginMarker)
+		fmt.Println(base64.StdEncoding.EncodeToString(data))
+		fmt.Println(fetchB64EndMarker)
+		return nil
+	}
+	if opts.fetchOut == "" {
+		_, err = os.Stdout.Write(data)
+		return err
+	}
+	return nil
+}
+
 type options struct {
 	out           string
 	interval      float64
 	port          int
 	target        string
+	healthPath    string
 	healthTimeout float64
 	noCgroup      bool
 	once          bool
 	procPattern   string
+
+	// One-shot HTTP fetch mode (dùng cho thu thập Go pprof / expvar từ bên trong Pod)
+	fetchURL     string
+	fetchOut     string
+	fetchB64     bool
+	fetchTimeout float64
+	fetchHeaders headerList
 }
 
 // snapshot takes a complete point-in-time metrics sample.
@@ -658,7 +765,7 @@ func snapshot(opts *options) map[string]any {
 		s["workers"] = workerSample(opts.procPattern)
 	}
 
-	hURL := strings.TrimRight(opts.target, "/") + "/health/live"
+	hURL := strings.TrimRight(opts.target, "/") + normalizeHealthPath(opts.healthPath)
 	hMS, hCode := healthSample(hURL, time.Duration(opts.healthTimeout*float64(time.Second)))
 	s["health_ms"] = hMS
 	s["health_code"] = hCode
@@ -672,12 +779,26 @@ func main() {
 	flag.Float64Var(&opts.interval, "interval", 1.0, "chu kỳ lấy mẫu tính bằng giây")
 	flag.IntVar(&opts.port, "port", 8000, "cổng dịch vụ TCP cần theo dõi")
 	flag.StringVar(&opts.target, "target", "http://127.0.0.1:8000", "URL gốc của dịch vụ mục tiêu")
+	flag.StringVar(&opts.healthPath, "health-path", "/health/live", "đường dẫn endpoint health check (vd: /health/live, /healthz, /health)")
 	flag.Float64Var(&opts.healthTimeout, "health-timeout", 5.0, "thời gian chờ tối đa cho request health check (giây)")
 	flag.BoolVar(&opts.noCgroup, "no-cgroup", false, "chạy ngoài pod: chỉ đo health")
 	flag.BoolVar(&opts.once, "once", false, "in một snapshot rồi thoát")
 	flag.StringVar(&opts.procPattern, "proc-pattern", "", "từ khóa lọc tiến trình ứng dụng (để trống: tự nhận diện ứng dụng)")
+	flag.StringVar(&opts.fetchURL, "fetch-url", "", "chế độ tải HTTP 1 lần (dùng để lấy pprof từ 127.0.0.1 trong Pod)")
+	flag.StringVar(&opts.fetchOut, "fetch-out", "", "đường dẫn lưu file đầu ra cho chế độ -fetch-url")
+	flag.BoolVar(&opts.fetchB64, "fetch-b64", false, "in dữ liệu tải được ở chế độ -fetch-url ra stdout dưới dạng base64")
+	flag.Float64Var(&opts.fetchTimeout, "fetch-timeout", 60.0, "timeout cho chế độ -fetch-url (giây)")
+	flag.Var(&opts.fetchHeaders, "fetch-header", "HTTP header bổ sung dạng 'Key: Value' cho chế độ -fetch-url (có thể truyền nhiều lần)")
 
 	flag.Parse()
+
+	if opts.fetchURL != "" {
+		if err := runFetchMode(opts); err != nil {
+			fmt.Fprintf(os.Stderr, "fetch failed (%s): %v\n", opts.fetchURL, err)
+			os.Exit(1)
+		}
+		return
+	}
 
 	if !opts.noCgroup {
 		cg2Path = resolveAppCgroupPath(opts.procPattern)

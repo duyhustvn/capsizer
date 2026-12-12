@@ -1,9 +1,13 @@
 package main
 
 import (
+	"bytes"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 func TestParseProcNetTCP(t *testing.T) {
@@ -40,5 +44,77 @@ func TestParseProcNetTCP(t *testing.T) {
 	}
 	if listen["backlog_max"] != 128 {
 		t.Errorf("backlog_max = %d; want 128", listen["backlog_max"])
+	}
+}
+
+func TestNormalizeHealthPath(t *testing.T) {
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{"", "/health/live"},
+		{"   ", "/health/live"},
+		{"/healthz", "/healthz"},
+		{"health", "/health"},
+		{"/api/v1/health", "/api/v1/health"},
+	}
+	for _, tc := range cases {
+		if got := normalizeHealthPath(tc.in); got != tc.want {
+			t.Errorf("normalizeHealthPath(%q) = %q; want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestFetchHTTP_BinaryAndHeaders(t *testing.T) {
+	wantPayload := []byte{0x1f, 0x8b, 0x08, 0x00, 0xde, 0xad, 0xbe, 0xef}
+	var gotAuth string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth = r.Header.Get("Authorization")
+		if r.URL.Path == "/fail" {
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte("not found"))
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(wantPayload)
+	}))
+	defer srv.Close()
+
+	data, code, err := fetchHTTP(srv.URL+"/debug/pprof/heap", 5*time.Second, []string{"Authorization: Bearer secret-tok"})
+	if err != nil {
+		t.Fatalf("fetchHTTP failed: %v", err)
+	}
+	if code != http.StatusOK {
+		t.Errorf("status = %d; want 200", code)
+	}
+	if gotAuth != "Bearer secret-tok" {
+		t.Errorf("Authorization header = %q; want 'Bearer secret-tok'", gotAuth)
+	}
+	if !bytes.Equal(data, wantPayload) {
+		t.Errorf("payload mismatch: got %x; want %x", data, wantPayload)
+	}
+
+	// Non-200 status should return error
+	_, code2, err2 := fetchHTTP(srv.URL+"/fail", 5*time.Second, nil)
+	if err2 == nil {
+		t.Fatalf("expected error on 404 response, got nil")
+	}
+	if code2 != http.StatusNotFound {
+		t.Errorf("status = %d; want 404", code2)
+	}
+
+	// Test runFetchMode writing file
+	outFile := filepath.Join(t.TempDir(), "out.pb.gz")
+	err = runFetchMode(&options{
+		fetchURL:     srv.URL + "/debug/pprof/heap",
+		fetchOut:     outFile,
+		fetchTimeout: 5,
+	})
+	if err != nil {
+		t.Fatalf("runFetchMode failed: %v", err)
+	}
+	saved, err := os.ReadFile(outFile)
+	if err != nil || !bytes.Equal(saved, wantPayload) {
+		t.Fatalf("saved file mismatch: err=%v, got=%x", err, saved)
 	}
 }

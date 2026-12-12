@@ -93,4 +93,44 @@ K8S_NAMESPACE="prod-ns"            # Namespace mặc định
 	if cfg2.K8sUseSudo {
 		t.Errorf("CLI override K8sUseSudo = true; want false (--k8s-no-sudo)")
 	}
+
+	// 3. Kiểm tra các cờ CLI Go pprof & health-path
+	cfg3, _, err := parseCommandConfig("run", []string{
+		"--env-file", envFile,
+		"--profile-type", "pprof,perf",
+		"--health-path", "/healthz",
+		"--pprof-port", "6065",
+		"--pprof-path", "/custom/pprof",
+		"--pprof-profiles", "cpu,heap,goroutine,trace",
+		"--pprof-seconds", "15",
+		"--pprof-trace-seconds", "3",
+		"--pprof-header", "Authorization: Bearer abc",
+	}, true)
+	if err != nil {
+		t.Fatalf("parseCommandConfig pprof flags error: %v", err)
+	}
+	if cfg3.ProfileType != "pprof,perf" {
+		t.Errorf("ProfileType = %q; want 'pprof,perf'", cfg3.ProfileType)
+	}
+	if cfg3.HealthPath != "/healthz" {
+		t.Errorf("HealthPath = %q; want '/healthz'", cfg3.HealthPath)
+	}
+	if cfg3.PprofPort != 6065 {
+		t.Errorf("PprofPort = %d; want 6065", cfg3.PprofPort)
+	}
+	if cfg3.PprofPath != "/custom/pprof" {
+		t.Errorf("PprofPath = %q; want '/custom/pprof'", cfg3.PprofPath)
+	}
+	if cfg3.PprofProfiles != "cpu,heap,goroutine,trace" {
+		t.Errorf("PprofProfiles = %q; want 'cpu,heap,goroutine,trace'", cfg3.PprofProfiles)
+	}
+	if cfg3.PprofSeconds != 15 {
+		t.Errorf("PprofSeconds = %d; want 15", cfg3.PprofSeconds)
+	}
+	if cfg3.PprofTraceSeconds != 3 {
+		t.Errorf("PprofTraceSeconds = %d; want 3", cfg3.PprofTraceSeconds)
+	}
+	if len(cfg3.PprofHeaders) != 1 || cfg3.PprofHeaders[0] != "Authorization: Bearer abc" {
+		t.Errorf("PprofHeaders = %v; want ['Authorization: Bearer abc']", cfg3.PprofHeaders)
+	}
 }
